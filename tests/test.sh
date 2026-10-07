@@ -405,7 +405,7 @@ expect "bridge: take-secret passes the caller" 0 "usine-hermes take-secret vul d
 expect "bridge: take-secret on itself allowed" 0 "usine-hermes take-secret vul vul DISCORD_BOT_TOKEN$" -- br take-secret vul DISCORD_BOT_TOKEN
 expect "bridge: take-secret needs a key" 2 "usage" -- br take-secret delta
 expect "bridge: take-secret bad key" 2 "usage" -- br take-secret delta 'A;B'
-expect "bridge: allow ids" 0 "usine-hermes allow 123\\\\?,456$" -- br allow 123,456
+expect "bridge: allow ids, caller last" 0 "usine-hermes allow 123\\\\?,456 vul$" -- br allow 123,456
 expect "bridge: allow digits only" 2 "invalid discord_allowed_users" -- br allow '1;2'
 expect "bridge: allow one argument" 2 "usage" -- br allow 1 2
 expect "bridge: memory passes the caller" 0 "usine-hermes memory vul$" -- br memory
@@ -420,6 +420,8 @@ expect "take-secret: writes the target .env" 0 "write $hr/delta/\.hermes/\.env \
 expect "take-secret: pending line kept, emptied" 0 "^# vul \.env keys: DISCORD_BOT_TOKEN OPENROUTER_API_KEY USINE_PENDING_SECRET$" -- ts delta OPENROUTER_API_KEY
 expect "take-secret: capture skill touched" 0 "touch $hr/vul/\.hermes/skills/usine-secret/SKILL\.md$" -- ts delta OPENROUTER_API_KEY
 if ts alpha DISCORD_BOT_TOKEN 2>&1 | grep -c >/dev/null "pending-secret"; then ko "take-secret: value never printed"; else ok "take-secret: value never printed"; fi
+expect "take-secret: running profile restarted for a key" 0 "systemctl restart usine-delta\.service" -- ts delta OPENROUTER_API_KEY
+expect "take-secret: caller hinted, not restarted" 0 "vul is running: apply with sudo usine-hermes restart vul" -- ts vul OPENROUTER_API_KEY
 expect "take-secret: unknown key refused" 2 "unknown key" -- ts delta PATH
 expect "take-secret: other provider's key refused" 2 "unknown key" -- ts delta XAI_API_KEY
 expect "take-secret: no pending secret" 1 "no pending secret" -- env USINE_CONFIG="$lcfg" PATH="$tmp/stub:$PATH" "$cli" take-secret delta alpha DISCORD_BOT_TOKEN --dry-run
@@ -432,6 +434,8 @@ al() { lc allow "$@" --dry-run; }
 expect "allow: config rewritten" 0 "^\| discord_allowed_users: 111,222$" -- al "111, 222"
 expect "allow: every profile's .env" 0 "^# alpha \.env keys: .*DISCORD_ALLOWED_USERS" -- al 111
 expect "allow: running profiles restarted" 0 "systemctl restart usine-delta\.service" -- al 111
+expect "allow: caller hinted" 0 "vul is running: apply with" -- al 111 vul
+if al 111 vul 2>&1 | grep -c >/dev/null "restart usine-vul"; then ko "allow: never restarts the caller"; else ok "allow: never restarts the caller"; fi
 expect "allow: digits only" 2 "invalid discord_allowed_users" -- al abc
 
 # memory: Honcho on with the pending OpenRouter key (or one asked hidden).
@@ -441,6 +445,8 @@ expect "memory: honcho on in the config" 0 "^\| honcho: true$" -- mm
 expect "memory: Honcho stack up" 0 "docker compose -f /opt/usine-hermes/honcho/docker-compose\.yml up -d" -- mm
 expect "memory: every profile wired" 0 "write $hr/alpha/\.hermes/honcho\.json" -- mm
 expect "memory: running profiles restarted" 0 "systemctl restart usine-delta\.service" -- mm
+if mm 2>&1 | grep -c >/dev/null "restart usine-vul"; then ko "memory: never restarts the caller"; else ok "memory: never restarts the caller"; fi
+expect "memory: honcho on only after Honcho is healthy" 0 "127\.0\.0\.1:8000/health"$'\n'"\+ write $lcfg" -- mm
 expect "memory: pending secret cleared" 0 "touch $hr/vul/\.hermes/skills/usine-secret/SKILL\.md$" -- mm
 if mm 2>&1 | grep -c >/dev/null "pending-secret"; then ko "memory: key never printed"; else ok "memory: key never printed"; fi
 expect "memory: asks the key hidden from a shell" 0 "OpenRouter key for the memory \(hidden\):" -- \

@@ -146,7 +146,7 @@ ask() {
   printf -v "$1" '%s' "$_reply"
 }
 
-# Shared OpenRouter key (Honcho + default profile key), root-only next to the config.
+# OpenRouter key stored by `memory` (Honcho + default profile key), root-only next to the config.
 KEY_FILE=$(dirname "$CONFIG")/openrouter.key
 
 # Writes the config once; a re-run keeps it, asks nothing. Discord ids and
@@ -566,7 +566,7 @@ cmd_create() {
   [[ -n $mission || $batch == 1 ]] || ask mission "$(t "What should $name do? (one sentence):" "Que doit faire $name ? (une phrase) :")"
   personality=${personality:-helpful, concise and friendly}
   mission=${mission:-help the operator with day-to-day tasks}
-  # The shared key (stored at init) is the default OpenRouter key.
+  # The memory's key (stored by `memory`) is the default OpenRouter key.
   [[ $provider != openrouter || ! -r $KEY_FILE ]] || key=$(<"$KEY_FILE")
   if [[ -n $provider && -z $key_name ]]; then
     sub_warning "$provider" >&2
@@ -784,16 +784,29 @@ menu_label() {
   esac
 }
 
+# restart_if_active <name> [skip]: apply a change to a running profile. The
+# bridge caller (<skip>) only gets the hint: a restart would cut its own turn.
+restart_if_active() {
+  systemctl is-active "$(unit_of "$1")" >/dev/null 2>&1 || return 0
+  if [[ $1 == "${2:-}" ]]; then
+    t "$1 is running: apply with sudo usine-hermes restart $1" "$1 tourne : applique avec sudo usine-hermes restart $1"
+  else
+    run systemctl restart "$(unit_of "$1")"
+  fi
+}
+
 # model <name>: pick a provider, then the login (as the profile user) or the
 # hidden key. The registry records it only once that worked.
 cmd_model() {
-  local name=$1 p i=0 choice provider key_name key="" unit
+  local name=$1 p i=0 choice provider key_name key="" enter
   need_managed "$name"
   need_root model
   printf '%s\n' "$(t "Which model for $name?" "Quel modèle pour $name ?")" >&2
   for p in $MENU; do
     i=$((i + 1))
-    printf '  %d) %s%s\n' "$i" "$(menu_label "$p")" "$( ((i > 1)) || t "   (Enter)" "   (Entrée)")" >&2
+    enter=
+    if [[ $i == 1 ]]; then enter="   $(t "(Enter)" "(Entrée)")"; fi
+    printf '  %d) %s%s\n' "$i" "$(menu_label "$p")" "$enter" >&2
   done
   ask choice ">"
   choice=${choice:-1}
@@ -811,8 +824,7 @@ cmd_model() {
   if [[ -n $key_name ]]; then env_set "$name" "$key_name" "$key"
   else sub_login "$name" "$provider"; fi
   echo "provider=$provider" | write_file 644 root:root "$REGISTRY/$name"
-  unit=$(unit_of "$name")
-  if systemctl is-active "$unit" >/dev/null 2>&1; then run systemctl restart "$unit"; fi
+  restart_if_active "$name"
   t "✓ $name now uses $(menu_label "$provider")." "✓ $name utilise maintenant $(menu_label "$provider")."
 }
 
@@ -824,7 +836,7 @@ cmd_chat() {
   [[ $DRY_RUN == 1 || (-t 0 && -t 1) ]] ||
     die "$(t "the chat needs a terminal (over SSH: ssh -t <host> sudo usine-hermes)" \
       "le chat a besoin d'un terminal (en SSH : ssh -t <hôte> sudo usine-hermes)")"
-  need_root ""
+  need_root chat
   home=$(home_of vulcain)
   cd / && run runuser --pty -u vulcain -- env HOME="$home" HERMES_HOME="$home/.hermes" \
     HERMES_LAZY_INSTALL_TARGET="$home/lazy-packages" \
@@ -892,18 +904,20 @@ cmd_take_secret() {
   if [[ $key == DISCORD_BOT_TOKEN ]] && ! systemctl is-active "$unit" >/dev/null 2>&1; then
     run systemctl enable --now "$unit"
     t "✓ $name started." "✓ $name démarrée."
+  else
+    restart_if_active "$name" "$from"
   fi
 }
 
-# allow <ids>: who may talk to every agent, in the config and every .env.
+# allow <ids> [from]: who may talk to every agent, in the config and every .env.
 cmd_allow() {
-  local ids=${1// /} p
+  local ids=${1// /} from=${2:-} p
   check_value discord_allowed_users "$ids"
   need_root allow
   cfg_set discord_allowed_users "$ids"
   for p in $(profiles); do
     env_set "$p" DISCORD_ALLOWED_USERS "$ids"
-    if systemctl is-active "$(unit_of "$p")" >/dev/null 2>&1; then run systemctl restart "$(unit_of "$p")"; fi
+    restart_if_active "$p" "$from"
   done
   t "✓ allowed Discord users: $ids" "✓ utilisateurs Discord autorisés : $ids"
 }
@@ -922,13 +936,15 @@ cmd_memory() {
   fi
   # printf is a builtin: the key never reaches a process argv.
   printf '%s\n' "$key" | write_file 600 root:root "$KEY_FILE" secret
-  [[ -z $from ]] || clear_pending "$from"
-  cfg_set honcho true
   bootstrap_docker
   bootstrap_honcho
+  # Only once Honcho is healthy: a failed run leaves memory off and the
+  # pending secret in place, so it can simply be retried.
+  cfg_set honcho true
+  [[ -z $from ]] || clear_pending "$from"
   for p in $(profiles); do
     wire_honcho "$p"
-    if systemctl is-active "$(unit_of "$p")" >/dev/null 2>&1; then run systemctl restart "$(unit_of "$p")"; fi
+    restart_if_active "$p" "$from"
   done
   t "✓ memory on" "✓ mémoire activée"
 }
@@ -996,9 +1012,11 @@ cmd_bridge() {
   fi
   need_root bridge
   run logger -t usine-hermes-bridge "caller=$caller action=$action target=${target:--}"
-  # take-secret and memory read the caller's pending secret.
+  # take-secret and memory read the caller's pending secret; all three
+  # leave the caller running instead of restarting it mid-turn.
   case $action in
     take-secret | memory) set -- "$caller" "$@" ;;
+    allow) set -- "$@" "$caller" ;;
   esac
   run systemd-run --wait --pipe --quiet --collect "$BIN" "$action" "$@" </dev/null
 }
@@ -1080,13 +1098,16 @@ main() {
     secret) cmd_secret "$@" ;;
     model) cmd_model "$1" ;;
     chat) cmd_chat ;;
-    allow) cmd_allow "${1:-}" ;;
+    allow)
+      [[ -z ${2:-} ]] || check_name "$2"
+      cmd_allow "${1:-}" "${2:-}"
+      ;;
     memory)
       [[ -z ${1:-} ]] || check_name "$1"
       cmd_memory "${1:-}"
       ;;
     take-secret)
-      [[ $# -eq 3 ]] || die "usage: usine-hermes take-secret <from> <name> <KEY>" 2
+      [[ $# -eq 3 ]] || die "$(t "usage: usine-hermes take-secret <from> <name> <KEY>" "usage : usine-hermes take-secret <source> <nom> <CLÉ>")" 2
       check_name "$1"
       check_name "$2"
       cmd_take_secret "$@"
