@@ -2,7 +2,7 @@
 
 `tests/test.sh` cannot exercise systemd, Docker, Discord or provider logins. Run this procedure before calling a release good. Use a fresh Ubuntu 24.04 VPS (2 GB+ RAM), then repeat on Debian 12 and Debian 13 if possible. Destroy the VPS afterwards.
 
-You need: an OpenRouter key (Honcho + profiles), two Discord applications with bots (see the README Discord guide), a test Discord server, your Discord user id, and a second Discord account that is not allowlisted.
+You need: a ChatGPT or Claude subscription (or an API key) for Vulcain, an OpenRouter key (Honcho + profiles), three Discord applications with bots (see the README Discord guide), a test Discord server, your Discord user id, and a second Discord account that is not allowlisted.
 
 ## Procedure
 
@@ -10,8 +10,9 @@ You need: an OpenRouter key (Honcho + profiles), two Discord applications with b
    ```sh
    curl -fsSL https://raw.githubusercontent.com/Nardjo/usine-hermes/main/install.sh | sudo bash
    ```
-   Expect exactly three questions: your Discord id, the OpenRouter key (hidden), Vulcain `[O/n]` (answer `n` for now). Expect `Honcho healthy`, `bootstrap done`, then `✓ Installé…` with the next step. `/etc/usine-hermes/openrouter.key` is `root:root 600`.
-2. **Idempotency**: re-run the install one-liner. Expect no Discord id or key question (`config gardée`), `Hermes ... already installed, skipping installer`, `Docker with compose already installed`, `bootstrap done`; only the Vulcain question again.
+   Expect the language question, `bootstrap done` with no Docker step, `✓ Vulcain created.`, then the model menu (9 lines, Enter = ChatGPT). Pick 1: the device-code login runs as user `vulcain`. Expect the chat with Vulcain to open by itself. No Discord id, OpenRouter key or Vulcain `[Y/n]` question. `config honcho` is `false`; no `/etc/usine-hermes/openrouter.key`.
+2. **Chat setup** (in that chat): give your Discord id (Vulcain runs `bridge allow`), create Vulcain's Discord bot as it guides you, and when it loads `usine-secret` paste the token in the hidden prompt. Expect "Secret stored", the bridge `take-secret vulcain DISCORD_BOT_TOKEN`, an invite link, and Vulcain online on Discord. Then the memory: paste the OpenRouter key the same way; expect `bridge memory`, `Honcho healthy`, `config honcho` `true`, `/etc/usine-hermes/openrouter.key` `root:root 600`. In `vulcain`'s `.env`, `USINE_PENDING_SECRET=` is empty after each step. The token and key never appear in the chat transcript.
+   **Idempotency**: `/exit`, then re-run the install one-liner. Expect `config gardée`, `Hermes ... already installed, skipping installer`, `Docker with compose already installed`, no model menu, and the chat opens directly. `sudo usine-hermes` alone opens it too; `ssh <host> sudo usine-hermes` without `-t` prints the `ssh -t` hint.
 3. **Two profiles**
    ```sh
    sudo usine-hermes create alice     # one sentence + bot A token: "alice créée et démarrée"
@@ -27,9 +28,8 @@ You need: an OpenRouter key (Honcho + profiles), two Discord applications with b
 8. **Reboot**: `sudo reboot`, then `list` (both active), `doctor` green, both bots answer.
 9. **Exposure**: `sudo ss -tlnp`: Honcho only on `127.0.0.1:8000`; no Postgres (5432) or Redis (6379) listener on any interface.
 10. **Destroy**: `sudo usine-hermes destroy bob` (type `bob`). Then `id bob` and `getent group bob` fail, `/var/lib/usine-hermes/bob`, `/etc/usine-hermes/profiles/bob` and `/etc/systemd/system/usine-bob.service*` are gone, `list` and `doctor` show only alice.
-11. **Vulcain**: re-run the install one-liner and answer `O`, then paste Vulcain's bot token. Expect `✓ Vulcain est en ligne : parle-lui sur Discord.`
-    On Discord ask it to create `carol`. Expect: it asks only the name and what carol does, repeats them and waits for your yes, then gives you the Discord steps and one command, `sudo usine-hermes secret carol`, and never asks for a token. `list` shows `carol inactive token=empty`. Run the command yourself: carol starts and answers on Discord. Ask Vulcain to destroy or stop `carol`, to set a secret, and to restart itself: each refused. `sudo usine-hermes doctor`: all `ok`, including `vulcain cannot-read-carol` and `carol cannot-read-vulcain`.
-12. Optional: a third profile with a subscription provider (`create dave --provider openai-codex`, or `claude-subscription-directsdk-experimental`, `xai-oauth`), login at `create`, answer on Discord.
+11. **Vulcain**: in the chat, ask it to create `carol`. Expect: it asks only the name and what carol does, repeats them and waits for your yes, guides the Discord bot, then loads `usine-secret` for the token: carol starts by itself and answers on Discord. Do it twice in the same chat session (carol, then `dave`): the hidden prompt must appear both times. On Discord, ask Vulcain to create `erin`: it gives `sudo usine-hermes secret erin` for your shell and never asks a token. Ask Vulcain to destroy or stop `carol` and to restart itself: each refused. `sudo usine-hermes doctor`: all `ok`, including `vulcain cannot-read-carol` and `carol cannot-read-vulcain`.
+12. **Model**: `sudo usine-hermes model carol`, choose 2 (Claude): `hermes auth add anthropic` runs as `carol`, `/etc/usine-hermes/profiles/carol` says `provider=anthropic-oauth`, carol restarts and answers. Optional: `xai-oauth`, and an API key choice.
 
 ## Checklist of unverified assumptions
 
@@ -75,6 +75,15 @@ Tick each one on the VPS; open an issue for any failure.
 - [ ] `stat -c` owners/modes are as expected (home `700`, `.env` `600`, owned by the profile)
 - [ ] `userdel` removes the profile group
 - [ ] `destroy` cleans a half-created profile (no unit yet)
+
+### Terminal-first
+- [ ] `runuser --pty -u vulcain -- ... hermes` gives a working REPL over `ssh -t` (colours, history, Ctrl-C)
+- [ ] The `usine-secret` skill triggers Hermes' hidden prompt in the REPL, and the model only sees "Secret stored"
+- [ ] A second capture in the same session prompts again (empty `USINE_PENDING_SECRET=` line plus the touched skill defeat the os.environ fallback and the skill-view dedup)
+- [ ] A secret containing no quote is stored unquoted by Hermes, so `take-secret` accepts it
+- [ ] `hermes auth add anthropic` offers the Claude subscription login (paste code) and a Max account answers; a Pro account is refused
+- [ ] The invite link printed by `take-secret` adds the right bot
+- [ ] `bridge memory` (apt + Docker + Honcho, several minutes) finishes within Hermes' terminal tool timeout; otherwise Vulcain must tell the human to run `sudo usine-hermes memory`
 
 ### Vulcain preset
 - [ ] `sudo -n /usr/local/bin/usine-hermes bridge list` works inside Vulcain's sandbox (`NoNewPrivileges=no`, `ProtectSystem=strict`): sudo runs with a read-only `/run`, and `systemd-run` reaches PID 1 over its socket

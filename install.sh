@@ -49,27 +49,26 @@ shopt -s nullglob
 for f in "$src"/templates/*; do
   install -m 644 "$f" "$share_dir/templates/"
 done
-install -D -m 644 "$src/skills/usine-hermes/SKILL.md" "$share_dir/skills/usine-hermes/SKILL.md"
+for f in "$src"/skills/*/SKILL.md; do
+  install -D -m 644 "$f" "$share_dir/skills/$(basename "$(dirname "$f")")/SKILL.md"
+done
 [[ -f $src/usine.example.yaml ]] && install -m 644 "$src/usine.example.yaml" "$share_dir/"
 
 t "Installed $bin_dir/usine-hermes and $share_dir." "Installé : $bin_dir/usine-hermes et $share_dir."
 
-# First setup, re-runnable: init and Vulcain ask only what is not known yet.
+# First setup, re-runnable: each step asks only what is not known yet.
 cli=$bin_dir/usine-hermes
+registry=/etc/usine-hermes/profiles
 "$cli" init
 # init may just have asked the language.
 lang=${USINE_LANG:-$("$cli" config lang)}
 "$cli" bootstrap
-if [[ ! -f /etc/usine-hermes/profiles/vulcain ]]; then
-  read -r -p "$(t "Install Vulcain, the agent that creates the other agents from Discord? [Y/n]" \
-    "Installer Vulcain, l'agent qui crée les autres agents depuis Discord ? [O/n]") " yn || yn=n
-  [[ $yn == [nN]* ]] || "$cli" create vulcain --preset vulcain
+[[ -f $registry/vulcain ]] || "$cli" create vulcain --preset vulcain
+grep -q '^provider=.' "$registry/vulcain" || "$cli" model vulcain
+# Then straight into the chat; Vulcain sets up Discord, memory and agents.
+if [[ -t 0 && -t 1 ]]; then
+  t "✓ Installed. Opening the chat with Vulcain (later: sudo usine-hermes)." \
+    "✓ Installé. Ouverture du chat avec Vulcain (plus tard : sudo usine-hermes)."
+  exec "$cli"
 fi
-# One clear next step instead of a full doctor report (run `usine-hermes doctor` for that).
-if systemctl is-active --quiet usine-vulcain.service; then
-  t "✓ Installed. Vulcain is online: talk to it on Discord." "✓ Installé. Vulcain est en ligne : parle-lui sur Discord."
-elif [[ -f /etc/usine-hermes/profiles/vulcain ]]; then
-  t "✓ Installed. To start Vulcain: sudo usine-hermes secret vulcain" "✓ Installé. Pour démarrer Vulcain : sudo usine-hermes secret vulcain"
-else
-  t "✓ Installed. Create your first agent: sudo usine-hermes create <name>" "✓ Installé. Crée ton premier agent : sudo usine-hermes create <nom>"
-fi
+t "✓ Installed. Talk to Vulcain: sudo usine-hermes" "✓ Installé. Parle à Vulcain : sudo usine-hermes"

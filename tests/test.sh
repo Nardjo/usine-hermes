@@ -38,6 +38,9 @@ expect "name checked by start too" 2 "invalid name" -- "$cli" start Bad
 # install.sh refuses unsupported OSes, then non-root runs.
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+# Example config with memory on, the state after `usine-hermes memory`.
+mkdir -p "$tmp/ex"; ex="$tmp/ex/usine.yaml"
+sed 's/^honcho:.*/honcho: true/' "$root/usine.example.yaml" >"$ex"
 osr() { printf 'ID=%s\nVERSION_ID="%s"\n' "$1" "$2" >"$tmp/$1-$2"; echo "$tmp/$1-$2"; }
 expect "install: missing os-release refused" 1 "unsupported OS" -- \
   env USINE_OS_RELEASE="$tmp/nope" "$BASH" "$root/install.sh"
@@ -58,55 +61,40 @@ if [[ $EUID -ne 0 ]]; then
   done
 fi
 
-# init: asks only the Discord id and the shared OpenRouter key; USINE_CONFIG
-# points at a non-root path, the key file lives next to it.
-cfgf="$tmp/etc/usine.yaml"; keyf="$tmp/etc/openrouter.key"
+# init: asks only the language; USINE_CONFIG points at a non-root path.
+cfgf="$tmp/etc/usine.yaml"
 uc() { env USINE_LANG=fr USINE_CONFIG="$cfgf" "$cli" "$@"; }
 expect "config without file points to init" 1 "usine-hermes init" -- uc config home_root
-expect "init asks the Discord id" 0 "Ton ID Discord \(Discord > Mode développeur > clic droit sur toi > Copier l'identifiant\) :" -- uc init --dry-run <<<123
-expect "init asks the OpenRouter key" 0 "Clé OpenRouter \(mémoire \+ agents, saisie masquée, Entrée = sans mémoire\) :" -- uc init --dry-run <<<123
-expect "init: USINE_LANG=en asks in English" 0 "Your Discord id \(Discord > Developer Mode > right-click yourself > Copy User ID\):" -- \
-  env USINE_LANG=en USINE_CONFIG="$cfgf" "$cli" init --dry-run <<<123
-expect "init: USINE_LANG=en key prompt in English" 0 "OpenRouter key \(memory \+ agents, hidden, Enter = no memory\):" -- \
-  env USINE_LANG=en USINE_CONFIG="$cfgf" "$cli" init --dry-run <<<123
-expect "init: USINE_LANG stored, not asked" 0 "^\| lang: fr$" -- uc init --dry-run <<<123
-if uc init --dry-run <<<123 2>&1 | grep -c >/dev/null "Langue"; then ko "init: USINE_LANG set, no language question"; else ok "init: USINE_LANG set, no language question"; fi
-# Without USINE_LANG: the language is the first question.
+expect "init: USINE_LANG stored, not asked" 0 "^\| lang: fr$" -- uc init --dry-run
+if [[ -n $(uc init --dry-run 2>&1 >/dev/null) ]]; then ko "init: USINE_LANG set, asks nothing"; else ok "init: USINE_LANG set, asks nothing"; fi
+# Without USINE_LANG: the language is the only question.
 li() { env -u USINE_LANG USINE_CONFIG="$tmp/l/usine.yaml" "$cli" "$@"; }
-expect "init asks the language first" 0 "^Language / Langue : \[1\] English  \[2\] Français  \(Enter = 1\) Your Discord id" -- li init --dry-run <<<$'\n123'
-expect "init: Enter = English" 0 "^\| lang: en$" -- li init --dry-run <<<$'\n123'
-expect "init: 2 = Français, next prompts in French" 0 "Ton ID Discord" -- li init --dry-run <<<$'2\n123'
-expect "init: 2 stores lang fr" 0 "^\| lang: fr$" -- li init --dry-run <<<$'2\n123'
-li init <<<$'2\n123' >/dev/null 2>&1
+asked=$(li init --dry-run 2>&1 >/dev/null <<<"")
+if [[ $asked == "Language / Langue : [1] English  [2] Français  (Enter = 1) " ]]; then ok "init asks only the language"; else ko "init asks only the language: $asked"; fi
+expect "init: Enter = English" 0 "^\| lang: en$" -- li init --dry-run <<<""
+expect "init: 2 stores lang fr" 0 "^\| lang: fr$" -- li init --dry-run <<<2
+li init <<<2 >/dev/null 2>&1
 expect "init: lang stored in config" 0 "^fr$" -- li config lang
 if li init <<<x 2>&1 | grep -c >/dev/null "Langue"; then ko "init re-run: language not asked again"; else ok "init re-run: language not asked again"; fi
 expect "config lang drives the CLI (no USINE_LANG)" 1 "pas un profil géré" -- li status nobody
-expect "init --dry-run prints the config" 0 "write $cfgf" -- uc init --dry-run <<<123
+expect "init --dry-run prints the config" 0 "write $cfgf" -- uc init --dry-run
 if [[ -e $cfgf ]]; then ko "init --dry-run writes nothing"; else ok "init --dry-run writes nothing"; fi
-expect "init needs a Discord id" 2 "Discord" -- uc init </dev/null
-expect "init rejects a bad Discord id" 2 "discord" -- uc init <<<abc
-expect "rejected init writes nothing" 1 "usine-hermes init" -- uc config home_root
-echo keep >"$tmp/other"; mkdir -p "$tmp/etc"; ln -f "$tmp/other" "$keyf"
-expect "init with id + key" 0 "" -- uc init <<<$'123, 456\nsk-or-shared-secret'
-if [[ $(cat "$tmp/other") == keep ]]; then ok "init never writes through a link"; else ko "init never writes through a link"; fi
-if [[ $(cat "$keyf") == sk-or-shared-secret && -n $(find "$keyf" -perm 600) ]]; then ok "init stores the shared key 600"; else ko "init stores the shared key 600"; fi
-if uc init <<<x 2>&1 | grep -cE >/dev/null "Ton ID|Clé"; then ko "init re-run asks nothing"; else ok "init re-run asks nothing"; fi
-expect "init re-run keeps the config" 0 "^123,456$" -- uc config discord_allowed_users
+expect "init writes the config" 0 "" -- uc init
+expect "init: nobody allowed yet" 0 "^$" -- uc config discord_allowed_users
+expect "init: memory off" 0 "^false$" -- uc config honcho
+if [[ -e $tmp/etc/openrouter.key ]]; then ko "init stores no key"; else ok "init stores no key"; fi
+expect "init re-run keeps the config" 0 "config gardée" -- uc init
 expect "config reads home_root default" 0 "^/var/lib/usine-hermes$" -- uc config home_root
 expect "config reads pinned hermes_version" 0 "^v2026\.9\.24$" -- uc config hermes_version
 expect "config reads per-provider model" 0 "^z-ai/glm-5\.2$" -- uc config model_openrouter
 expect "config reads dashed provider model" 0 "^sonnet$" -- uc config model_claude_subscription_directsdk_experimental
-expect "honcho on with a key" 0 "^true$" -- uc config honcho
+expect "config reads Claude subscription model" 0 "^claude-sonnet-4-6$" -- uc config model_anthropic_oauth
 expect "config reads peer_name default" 0 "^owner$" -- uc config peer_name
 expect "config reads honcho_url" 0 "^http://127\.0\.0\.1:8000$" -- uc config honcho_url
 expect "config unknown key fails" 1 "clé de config inconnue" -- uc config nope
 if grep -qiE "key|token|secret|password" <(grep -v '^#' "$cfgf" | cut -d: -f1); then ko "config holds no secret keys"; else ok "config holds no secret keys"; fi
-if grep -q sk-or-shared "$cfgf"; then ko "config holds no secret"; else ok "config holds no secret"; fi
 keys() { grep -E '^[a-z_]+:' "$1" | cut -d: -f1 | sort; }
 if [[ "$(keys "$cfgf")" == "$(keys "$root/usine.example.yaml")" ]]; then ok "example has same keys as init"; else ko "example has same keys as init"; fi
-env USINE_LANG=en USINE_CONFIG="$tmp/etc2/usine.yaml" "$cli" init <<<123 >/dev/null 2>&1
-expect "init without key: honcho off" 0 "^false$" -- env USINE_CONFIG="$tmp/etc2/usine.yaml" "$cli" config honcho
-if [[ -e $tmp/etc2/openrouter.key ]]; then ko "init without key stores none"; else ok "init without key stores none"; fi
 expect "config reads example via USINE_CONFIG" 0 "^gpt-6-sol$" -- \
   env USINE_CONFIG="$root/usine.example.yaml" "$cli" config model_openai_api
 # Loaded config is validated too (it feeds sed, honcho.json and rm -rf paths).
@@ -122,7 +110,7 @@ expect "load rejects bad hermes_version" 2 "invalid hermes_version" -- badc herm
 expect "load rejects bad peer_name" 2 "invalid peer_name" -- badc peer_name '"x' config honcho
 
 # bootstrap --dry-run: planned Hermes install, no root, no network.
-bs() { env USINE_CONFIG="$root/usine.example.yaml" "$cli" bootstrap --dry-run; }
+bs() { env USINE_CONFIG="$ex" "$cli" bootstrap --dry-run; }
 expect "bootstrap: apt prereqs" 0 "apt-get install -y .*git.*curl" -- bs
 expect "bootstrap: tag resolved via ls-remote" 0 \
   "git ls-remote https://github.com/NousResearch/hermes-agent .*refs/tags/v2026\.9\.24" -- bs
@@ -147,13 +135,13 @@ fi
 
 # create --dry-run: full plan, no root. With every flag but no token on a
 # non-TTY stdin it never prompts and does not start.
-cr() { env USINE_CONFIG="$root/usine.example.yaml" "$cli" create "$@" --dry-run; }
+cr() { env USINE_CONFIG="$ex" "$cli" create "$@" --dry-run; }
 crf() { cr ab --personality "dry wit" --mission "watch the logs" --provider anthropic; }
 expect "create: system nologin user + own group" 0 \
   "useradd --system --user-group --home-dir /var/lib/usine-hermes/ab --no-create-home --shell /usr/sbin/nologin ab" -- crf
 expect "create: private home 700 owned by profile" 0 "install -d -m 700 -o ab -g ab /var/lib/usine-hermes/ab" -- crf
-# Root-owned registry next to the config (here the repo root), right after useradd.
-expect "create: ownership marker in root registry" 0 "write $root/profiles/ab \(mode 644, owner root:root\)" -- crf
+# Root-owned registry next to the config, right after useradd.
+expect "create: ownership marker in root registry" 0 "write $tmp/ex/profiles/ab \(mode 644, owner root:root\)" -- crf
 expect "create: marker records the provider" 0 "^\| provider=anthropic$" -- crf
 if crf 2>&1 | grep -A2 "useradd" | grep -c >/dev/null "profiles/ab "; then ok "create: marker right after useradd"; else ko "create: marker right after useradd"; fi
 if crf 2>&1 | grep -c >/dev/null "lib/usine-hermes/ab/\.usine-hermes"; then ko "create: no marker in profile home"; else ok "create: no marker in profile home"; fi
@@ -243,7 +231,15 @@ hh=/var/lib/usine-hermes/vul/.hermes
 expect "preset: unknown preset rejected" 2 "unknown preset" -- cr vul --preset nope --provider openrouter
 expect "preset: Vulcain SOUL installed" 0 "write $hh/SOUL\.md \(mode 644, owner vul:vul\)" -- vc
 expect "preset: SOUL never handles secrets" 0 "^\| .*[Nn]ever ask.*secret" -- vc
-expect "preset: skill dir owned by profile" 0 "install -d -m 700 -o vul -g vul $hh/skills $hh/skills/usine-hermes$" -- vc
+expect "preset: skill dir owned by profile" 0 "install -d -m 700 -o vul -g vul $hh/skills/usine-hermes$" -- vc
+expect "preset: secret capture skill installed" 0 \
+  "install -m 644 -o vul -g vul $root/skills/usine-secret/SKILL\.md $hh/skills/usine-secret/SKILL\.md" -- vc
+expect "preset: SOUL in the config language" 0 "^\| .*operator's language: .en." -- vc
+# Install flow: the preset without a provider; `model` picks it afterwards.
+vn() { cr vul --preset vulcain; }
+if vn 2>&1 | grep -cE >/dev/null "model\.provider|_API_KEY|Log in later|$prompts"; then ko "preset: no provider, no model step"; else ok "preset: no provider, no model step"; fi
+expect "preset: registry has no provider yet" 0 "^\| provider=$" -- vn
+expect "preset: never asks a token" 0 "✓ Vulcain created\.$" -- vn
 expect "preset: Vulcain skill installed in its profile" 0 \
   "install -m 644 -o vul -g vul $root/skills/usine-hermes/SKILL\.md $hh/skills/usine-hermes/SKILL\.md" -- vc
 expect "preset: only the bridge is pre-approved" 0 \
@@ -265,7 +261,7 @@ fi
 
 # Lifecycle against a fake home_root; systemctl/journalctl stubbed on PATH.
 hr="$tmp/homes"; lcfg="$tmp/life.yaml"
-sed "s|^home_root:.*|home_root: $hr|" "$root/usine.example.yaml" >"$lcfg"
+sed "s|^home_root:.*|home_root: $hr|" "$ex" >"$lcfg"
 mkprof() { mkdir -p "$hr/$1/.hermes" "$tmp/profiles"; echo "provider=${4:-openrouter}" >"$tmp/profiles/$1"; printf 'DISCORD_BOT_TOKEN=%s\nOPENROUTER_API_KEY=%s\n' "$2" "$3" >"$hr/$1/.hermes/.env"; }
 mkprof alpha "" ""
 mkprof beta "tok.beta.1234567890" "sk-or-beta-secret"
@@ -335,9 +331,9 @@ sec() { lc secret "$1" "$2" --dry-run <<<"$3"; }
 expect "secret: hidden prompt names key and profile" 0 "OPENROUTER_API_KEY for delta \(hidden\):" -- sec delta OPENROUTER_API_KEY sk-or-new-secret
 expect "secret: .env rewritten 600 owned by profile" 0 \
   "write $hr/delta/\.hermes/\.env \(mode 600, owner delta:delta\)" -- sec delta DISCORD_BOT_TOKEN new.token.123456
-expect "secret: replaces an existing key" 0 "^# \.env keys: OPENROUTER_API_KEY DISCORD_BOT_TOKEN$" -- sec delta DISCORD_BOT_TOKEN new.token.123456
+expect "secret: replaces an existing key" 0 "^# [a-z]+ \.env keys: OPENROUTER_API_KEY DISCORD_BOT_TOKEN$" -- sec delta DISCORD_BOT_TOKEN new.token.123456
 mkprof epsilon "" "" xai
-expect "secret: appends a missing key" 0 "^# \.env keys: DISCORD_BOT_TOKEN OPENROUTER_API_KEY XAI_API_KEY$" -- sec epsilon XAI_API_KEY xai-new-secret
+expect "secret: appends a missing key" 0 "^# [a-z]+ \.env keys: DISCORD_BOT_TOKEN OPENROUTER_API_KEY XAI_API_KEY$" -- sec epsilon XAI_API_KEY xai-new-secret
 expect "secret: other provider's key refused" 2 "unknown key.*allowed: DISCORD_BOT_TOKEN OPENROUTER_API_KEY\)$" -- sec delta XAI_API_KEY x
 mkprof zeta "" "" openai-codex
 expect "secret: subscription profile takes only the token" 2 "allowed: DISCORD_BOT_TOKEN\)$" -- sec zeta OPENAI_API_KEY x
@@ -348,7 +344,7 @@ expect "secret: restart hint when active" 0 "usine-hermes restart delta" -- sec 
 expect "secret: French prompt" 0 "OPENROUTER_API_KEY pour delta \(saisie masquée\) :" -- env USINE_LANG=fr USINE_CONFIG="$lcfg" PATH="$tmp/stub:$PATH" "$cli" secret delta OPENROUTER_API_KEY --dry-run <<<sk-or-new-secret
 tk() { env USINE_LANG="${TL:-fr}" STUB_INACTIVE="${STOPPED-1}" USINE_CONFIG="$lcfg" PATH="$tmp/stub:$PATH" "$cli" secret "$1" --dry-run <<<"$2"; }
 expect "secret <name>: asks the bot token" 0 "Token du bot Discord d'alpha :" -- tk alpha new.alpha.123456
-expect "secret <name>: sets DISCORD_BOT_TOKEN" 0 "^# \.env keys: OPENROUTER_API_KEY DISCORD_BOT_TOKEN$" -- tk alpha new.alpha.123456
+expect "secret <name>: sets DISCORD_BOT_TOKEN" 0 "^# [a-z]+ \.env keys: OPENROUTER_API_KEY DISCORD_BOT_TOKEN$" -- tk alpha new.alpha.123456
 expect "secret <name>: starts a stopped profile" 0 "systemctl enable --now usine-alpha\.service" -- tk alpha new.alpha.123456
 expect "secret <name>: says it runs" 0 "✓ alpha démarrée\. Mentionne @alpha sur Discord\." -- tk alpha new.alpha.123456
 tke() { TL=en tk "$@"; }
@@ -404,6 +400,87 @@ expect "bridge: create of itself refused" 2 "own profile" -- br create vul --per
 sed 's/^max_profiles:.*/max_profiles: 7/' "$lcfg" >"$tmp/full.yaml"
 expect "bridge: max_profiles enforced" 1 "max_profiles" -- env USINE_CONFIG="$tmp/full.yaml" SUDO_USER=vul PATH="$tmp/stub:$PATH" \
   "$cli" bridge create newbie --personality a --mission m --provider xai --dry-run
+# Bridge actions for the terminal-first setup.
+expect "bridge: take-secret passes the caller" 0 "usine-hermes take-secret vul delta OPENROUTER_API_KEY$" -- br take-secret delta OPENROUTER_API_KEY
+expect "bridge: take-secret on itself allowed" 0 "usine-hermes take-secret vul vul DISCORD_BOT_TOKEN$" -- br take-secret vul DISCORD_BOT_TOKEN
+expect "bridge: take-secret needs a key" 2 "usage" -- br take-secret delta
+expect "bridge: take-secret bad key" 2 "usage" -- br take-secret delta 'A;B'
+expect "bridge: allow ids" 0 "usine-hermes allow 123\\\\?,456$" -- br allow 123,456
+expect "bridge: allow digits only" 2 "invalid discord_allowed_users" -- br allow '1;2'
+expect "bridge: allow one argument" 2 "usage" -- br allow 1 2
+expect "bridge: memory passes the caller" 0 "usine-hermes memory vul$" -- br memory
+expect "bridge: memory takes nothing" 2 "usage" -- br memory x
+
+# take-secret: the pending secret captured hidden in vul's .env moves to a profile.
+app=$(printf 123456789012345678 | base64)
+echo "USINE_PENDING_SECRET=$app.Gabcde.pending-secret-value-1234567890" >>"$hr/vul/.hermes/.env"
+ts() { env STUB_INACTIVE="${STOPPED-}" USINE_CONFIG="$lcfg" PATH="$tmp/stub:$PATH" "$cli" take-secret vul "$@" --dry-run; }
+tss() { STOPPED=1 ts "$@"; }
+expect "take-secret: writes the target .env" 0 "write $hr/delta/\.hermes/\.env \(mode 600, owner delta:delta\)" -- ts delta OPENROUTER_API_KEY
+expect "take-secret: pending line kept, emptied" 0 "^# vul \.env keys: DISCORD_BOT_TOKEN OPENROUTER_API_KEY USINE_PENDING_SECRET$" -- ts delta OPENROUTER_API_KEY
+expect "take-secret: capture skill touched" 0 "touch $hr/vul/\.hermes/skills/usine-secret/SKILL\.md$" -- ts delta OPENROUTER_API_KEY
+if ts alpha DISCORD_BOT_TOKEN 2>&1 | grep -c >/dev/null "pending-secret"; then ko "take-secret: value never printed"; else ok "take-secret: value never printed"; fi
+expect "take-secret: unknown key refused" 2 "unknown key" -- ts delta PATH
+expect "take-secret: other provider's key refused" 2 "unknown key" -- ts delta XAI_API_KEY
+expect "take-secret: no pending secret" 1 "no pending secret" -- env USINE_CONFIG="$lcfg" PATH="$tmp/stub:$PATH" "$cli" take-secret delta alpha DISCORD_BOT_TOKEN --dry-run
+expect "take-secret: token starts a stopped profile" 0 "systemctl enable --now usine-alpha\.service" -- tss alpha DISCORD_BOT_TOKEN
+expect "take-secret: invite link from the token" 0 "client_id=123456789012345678&scope=bot\+applications\.commands" -- ts alpha DISCORD_BOT_TOKEN
+expect "take-secret: unmanaged source refused" 1 "not a managed profile" -- env USINE_CONFIG="$lcfg" "$cli" take-secret stranger alpha DISCORD_BOT_TOKEN --dry-run
+
+# allow: Discord ids in the config and every profile's .env.
+al() { lc allow "$@" --dry-run; }
+expect "allow: config rewritten" 0 "^\| discord_allowed_users: 111,222$" -- al "111, 222"
+expect "allow: every profile's .env" 0 "^# alpha \.env keys: .*DISCORD_ALLOWED_USERS" -- al 111
+expect "allow: running profiles restarted" 0 "systemctl restart usine-delta\.service" -- al 111
+expect "allow: digits only" 2 "invalid discord_allowed_users" -- al abc
+
+# memory: Honcho on with the pending OpenRouter key (or one asked hidden).
+mm() { lc memory vul --dry-run; }
+expect "memory: key file root 600" 0 "write $tmp/openrouter\.key \(mode 600, owner root:root\)" -- mm
+expect "memory: honcho on in the config" 0 "^\| honcho: true$" -- mm
+expect "memory: Honcho stack up" 0 "docker compose -f /opt/usine-hermes/honcho/docker-compose\.yml up -d" -- mm
+expect "memory: every profile wired" 0 "write $hr/alpha/\.hermes/honcho\.json" -- mm
+expect "memory: running profiles restarted" 0 "systemctl restart usine-delta\.service" -- mm
+expect "memory: pending secret cleared" 0 "touch $hr/vul/\.hermes/skills/usine-secret/SKILL\.md$" -- mm
+if mm 2>&1 | grep -c >/dev/null "pending-secret"; then ko "memory: key never printed"; else ok "memory: key never printed"; fi
+expect "memory: asks the key hidden from a shell" 0 "OpenRouter key for the memory \(hidden\):" -- \
+  env USINE_LANG=en USINE_CONFIG="$lcfg" PATH="$tmp/stub:$PATH" "$cli" memory --dry-run <<<sk-or-x
+expect "memory: empty key refused" 1 "empty" -- env USINE_CONFIG="$lcfg" PATH="$tmp/stub:$PATH" "$cli" memory --dry-run </dev/null
+
+# model: provider menu for any profile, login or hidden key, registry updated.
+md() { env USINE_LANG=en USINE_CONFIG="$lcfg" PATH="$tmp/stub:$PATH" "$cli" model delta --dry-run; }
+expect "model: menu of nine providers" 0 "^  9\) DeepSeek \(API key\)$" -- md <<<""
+expect "model: Enter = ChatGPT subscription" 0 "hermes config set model\.provider openai-codex$" -- md <<<""
+expect "model: ChatGPT login as the profile" 0 "^\+ runuser -u delta -- .*hermes auth add openai-codex$" -- md <<<""
+expect "model: Claude subscription is Hermes' anthropic login" 0 "^\+ runuser -u delta -- .*hermes auth add anthropic$" -- md <<<2
+expect "model: Claude subscription warns Max only" 0 "Max plan" -- md <<<2
+expect "model: Claude subscription provider" 0 "hermes config set model\.provider anthropic$" -- md <<<2
+expect "model: registry updated" 0 "write $tmp/profiles/delta \(mode 644, owner root:root\)"$'\n'"\| provider=anthropic-oauth$" -- md <<<2
+expect "model: key asked hidden" 0 "OPENROUTER_API_KEY for delta \(hidden\):" -- md <<<$'3\nsk-or-model-secret'
+expect "model: key written to .env" 0 "^# delta \.env keys: .*OPENROUTER_API_KEY" -- md <<<$'3\nsk-or-model-secret'
+if md <<<$'3\nsk-or-model-secret' 2>&1 | grep -c >/dev/null "sk-or-model"; then ko "model: key never printed"; else ok "model: key never printed"; fi
+if md <<<$'3\nsk-or-model-secret' 2>&1 | grep -c >/dev/null "auth add"; then ko "model: no login for a key"; else ok "model: no login for a key"; fi
+expect "model: running profile restarted" 0 "systemctl restart usine-delta\.service" -- md <<<3$'\n'k
+expect "model: empty key changes nothing" 1 "empty" -- md <<<$'4\n'
+expect "model: invalid choice" 2 "invalid choice" -- md <<<12
+i=0
+for p in openai-codex anthropic openrouter anthropic openai-api xai xai-oauth gemini deepseek; do
+  i=$((i + 1))
+  expect "model: choice $i sets $p" 0 "model\.provider $p$" -- md <<<"$i"$'\n'k
+done
+expect "model: unmanaged profile refused" 1 "not a managed profile" -- lc model stranger --dry-run
+if [[ $EUID -ne 0 ]]; then
+  expect "model: non-root refused" 1 "must run as root" -- lc model delta <<<1
+fi
+
+# No argument: the terminal chat with Vulcain, once it exists.
+ch() { env USINE_CONFIG="$lcfg" PATH="$tmp/stub:$PATH" "$cli" "$@"; }
+expect "chat: no Vulcain yet shows help" 0 "Usage" -- ch
+echo provider=openai-codex >"$tmp/profiles/vulcain"
+expect "chat: Hermes REPL as vulcain with a pty" 0 \
+  "^\+ runuser --pty -u vulcain -- env HOME=$hr/vulcain HERMES_HOME=$hr/vulcain/\.hermes .* hermes$" -- ch --dry-run
+expect "chat: needs a terminal" 1 "ssh -t" -- ch
+rm -f "$tmp/profiles/vulcain"
 if [[ $EUID -ne 0 ]]; then
   expect "bridge: non-root refused" 1 "must run as root" -- env SUDO_USER=vul USINE_CONFIG="$lcfg" "$cli" bridge list
 fi
@@ -476,7 +553,7 @@ expect "bootstrap: Honcho compose installed" 0 "/opt/usine-hermes/honcho/docker-
 expect "bootstrap: Honcho .env root 600" 0 \
   "write /opt/usine-hermes/honcho/\.env \(mode 600, owner root:root\)" -- bs
 if [[ -z $(bs 2>&1 >/dev/null) ]]; then ok "bootstrap: asks nothing (shared key)"; else ko "bootstrap: asks nothing (shared key)"; fi
-expect "bootstrap: Honcho key from the shared key file" 0 "# Honcho key: $root/openrouter\.key" -- bs
+expect "bootstrap: Honcho key from the shared key file" 0 "# Honcho key: $tmp/ex/openrouter\.key" -- bs
 expect "bootstrap: Honcho up -d" 0 "docker compose -f /opt/usine-hermes/honcho/docker-compose\.yml up -d" -- bs
 expect "bootstrap: waits for Honcho health" 0 "http://127\.0\.0\.1:8000/health" -- bs
 if bs 2>&1 | grep -cE >/dev/null "LLM_OPENAI_API_KEY=|POSTGRES_PASSWORD="; then ko "bootstrap: Honcho secrets not printed"; else ok "bootstrap: Honcho secrets not printed"; fi

@@ -10,15 +10,20 @@ die() {
 usage() {
   if [[ $UI_LANG == fr ]]; then
     cat <<'EOF'
-Usage : usine-hermes <commande> [args] [--dry-run]
+Usage : usine-hermes [<commande> [args]] [--dry-run]
+
+Sans commande : ouvre le chat avec Vulcain dans le terminal.
 
 Commandes :
-  init                 demande la langue, l'ID Discord et la clé OpenRouter, écrit la config une fois
+  init                 demande la langue, écrit la config une fois
   config <clé>         affiche une valeur de config
-  bootstrap            installe Hermes, Docker et Honcho (idempotent)
+  bootstrap            installe Hermes (et Docker + Honcho si la mémoire est activée)
   create <nom> [--mission T] [--personality T] [--provider P] [--preset vulcain]
                        crée un profil isolé ; le démarre si un token est donné
+  model <nom>          choisit le fournisseur du modèle d'un profil (connexion ou clé)
   secret <nom> [CLÉ]   définit le token Discord (puis démarre) ou une CLÉ (masquée)
+  allow <ids>          IDs Discord autorisés à parler aux agents (séparés par des virgules)
+  memory               active la mémoire Honcho (clé OpenRouter masquée)
   start <nom>          active et démarre un profil
   stop <nom>           arrête un profil
   restart <nom>        redémarre un profil
@@ -34,15 +39,20 @@ EOF
     return
   fi
   cat <<'EOF'
-Usage: usine-hermes <command> [args] [--dry-run]
+Usage: usine-hermes [<command> [args]] [--dry-run]
+
+No command: open the terminal chat with Vulcain.
 
 Commands:
-  init                 ask the language, the Discord id and OpenRouter key, write the config once
+  init                 ask the language, write the config once
   config <key>         print one config value
-  bootstrap            install Hermes, Docker and Honcho (idempotent)
+  bootstrap            install Hermes (and Docker + Honcho once memory is on)
   create <name> [--mission T] [--personality T] [--provider P] [--preset vulcain]
                        create an isolated profile; starts it if given a token
+  model <name>         pick a profile's model provider (login or key)
   secret <name> [KEY]  set the Discord token (then start) or one KEY (hidden)
+  allow <ids>          Discord user ids allowed to talk to the agents (comma-separated)
+  memory               turn on Honcho memory (hidden OpenRouter key)
   start <name>         enable and start a profile
   stop <name>          stop a profile
   restart <name>       restart a profile
@@ -61,7 +71,11 @@ DRY_RUN=0
 CONFIG=${USINE_CONFIG:-/etc/usine-hermes/usine.yaml}
 
 # Hermes provider ids offered by create; model keys are model_<id with - as _>.
-PROVIDERS="openrouter anthropic claude-subscription-directsdk-experimental openai-api openai-codex xai xai-oauth gemini deepseek"
+PROVIDERS="openrouter anthropic anthropic-oauth claude-subscription-directsdk-experimental openai-api openai-codex xai xai-oauth gemini deepseek"
+
+# Hermes model.provider of a usine provider id: anthropic-oauth is the
+# Claude subscription through Hermes' own Anthropic login.
+hermes_provider() { if [[ $1 == anthropic-oauth ]]; then echo anthropic; else echo "$1"; fi; }
 
 # Run a command, or only print it (shell-quoted) under --dry-run.
 run() {
@@ -135,22 +149,13 @@ ask() {
 # Shared OpenRouter key (Honcho + default profile key), root-only next to the config.
 KEY_FILE=$(dirname "$CONFIG")/openrouter.key
 
-# Writes the config and the shared key once; a re-run keeps them, asks nothing.
+# Writes the config once; a re-run keeps it, asks nothing. Discord ids and
+# memory come later, from the chat with Vulcain (allow, memory).
 cmd_init() {
   [[ ! -e $CONFIG ]] || { t "config kept: $CONFIG" "config gardée : $CONFIG"; return; }
-  local allow key honcho=true
-  # First question, bilingual; USINE_LANG answers it (tests, scripts).
+  # The only question, bilingual; USINE_LANG answers it (tests, scripts).
   [[ -n ${USINE_LANG:-} ]] || ask UI_LANG "Language / Langue : [1] English  [2] Français  (Enter = 1)"
   if [[ $UI_LANG == 2 || $UI_LANG == fr ]]; then UI_LANG=fr; else UI_LANG=en; fi
-  ask allow "$(t "Your Discord id (Discord > Developer Mode > right-click yourself > Copy User ID):" \
-    "Ton ID Discord (Discord > Mode développeur > clic droit sur toi > Copier l'identifiant) :")"
-  allow=${allow// /}
-  [[ -n $allow ]] || die "$(t "a Discord id is needed: only its owner may talk to the agents" \
-    "il faut un ID Discord : seul son propriétaire peut parler aux agents")" 2
-  check_value discord_allowed_users "$allow"
-  secret key "$(t "OpenRouter key (memory + agents, hidden, Enter = no memory):" \
-    "Clé OpenRouter (mémoire + agents, saisie masquée, Entrée = sans mémoire) :")"
-  [[ -n $key ]] || honcho=false
 
   run mkdir -p "$(dirname "$CONFIG")"
   # Owned by the caller (root on a VPS); readable, it holds no secrets.
@@ -161,6 +166,7 @@ home_root: /var/lib/usine-hermes
 hermes_version: v2026.9.24
 model_openrouter: z-ai/glm-5.2
 model_anthropic: claude-sonnet-4-6
+model_anthropic_oauth: claude-sonnet-4-6
 model_claude_subscription_directsdk_experimental: sonnet
 model_openai_api: gpt-6-sol
 model_openai_codex: gpt-6-sol
@@ -168,14 +174,12 @@ model_xai: grok-4.6
 model_xai_oauth: grok-4.6
 model_gemini: gemini-3.8-flash
 model_deepseek: deepseek-flash
-discord_allowed_users: $allow
-honcho: $honcho
+discord_allowed_users:
+honcho: false
 peer_name: owner
 honcho_url: http://127.0.0.1:8000
 max_profiles: 10
 EOF
-  # printf is a builtin: the key never reaches a process argv.
-  [[ -z $key ]] || printf '%s\n' "$key" | write_file 600 "$EUID" "$KEY_FILE" secret
 }
 
 HERMES_REPO=https://github.com/NousResearch/hermes-agent
@@ -344,7 +348,7 @@ cmd_bootstrap() {
 # Repo checkout first (tests, ./bin/usine-hermes), then the install.sh location.
 TEMPLATES=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/templates
 [[ -d $TEMPLATES ]] || TEMPLATES=/usr/local/share/usine-hermes/templates
-SKILL=$(dirname "$TEMPLATES")/skills/usine-hermes/SKILL.md
+SKILLS=$(dirname "$TEMPLATES")/skills
 # Installed CLI: the only command the Vulcain preset may run as root.
 BIN=/usr/local/bin/usine-hermes
 
@@ -414,7 +418,7 @@ write_file() {
 }
 
 render() {
-  sed -e "s|__NAME__|$1|g" -e "s|__HOME_ROOT__|$(cfg home_root)|g" \
+  sed -e "s|__NAME__|$1|g" -e "s|__HOME_ROOT__|$(cfg home_root)|g" -e "s|__LANG__|$(cfg lang)|g" \
     -e "s|__HOME__|$(home_of "$1")|g" "$TEMPLATES/$2"
 }
 
@@ -431,6 +435,11 @@ as_profile() {
 # Limits shown before a subscription login.
 sub_warning() {
   case $1 in
+    anthropic-oauth)
+      t "Claude subscription (anthropic-oauth): needs a Max plan plus extra-usage credits;
+Pro plans are refused for agent use." \
+        "Abonnement Claude (anthropic-oauth) : exige un plan Max avec des crédits d'usage supplémentaires ;
+les plans Pro sont refusés pour un agent." ;;
     claude-subscription-directsdk-experimental)
       t "Claude subscription runs through Hermes' experimental claude-subscription-directsdk plugin:
 it may break on upgrades, bills your Agent SDK allowance (~1.7x a normal session),
@@ -455,7 +464,7 @@ vérifie ta formule si le bot ne reçoit que des refus." ;;
 sub_login() {
   case $2 in
     claude-subscription-directsdk-experimental) as_profile "$1" claude auth login ;;
-    *) as_profile "$1" hermes auth add "$2" ;;
+    *) as_profile "$1" hermes auth add "$(hermes_provider "$2")" ;;
   esac
 }
 
@@ -481,19 +490,41 @@ check_token() {
   return 0
 }
 
-# Operator bits of the Vulcain preset: its skill, a pre-approved bridge
+# Operator bits of the Vulcain preset: its skills, a pre-approved bridge
 # command (no blanket YOLO), one sudoers rule, and the NoNewPrivileges drop-in.
 install_vulcain() {
   local name=$1 hermes_home sudoers=/etc/sudoers.d/usine-hermes-$1
   hermes_home=$(home_of "$name")/.hermes
-  run install -d -m 700 -o "$name" -g "$name" "$hermes_home/skills" "$hermes_home/skills/usine-hermes"
-  run install -m 644 -o "$name" -g "$name" "$SKILL" "$hermes_home/skills/usine-hermes/SKILL.md"
+  local skill
+  run install -d -m 700 -o "$name" -g "$name" "$hermes_home/skills"
+  for skill in usine-hermes usine-secret; do
+    run install -d -m 700 -o "$name" -g "$name" "$hermes_home/skills/$skill"
+    run install -m 644 -o "$name" -g "$name" "$SKILLS/$skill/SKILL.md" "$hermes_home/skills/$skill/SKILL.md"
+  done
   as_profile "$name" hermes config set command_allowlist "[\"sudo -n $BIN bridge *\"]"
   # sudo ignores sudoers.d names with a dot: stage, check, then publish.
   echo "$name ALL=(root) NOPASSWD: $BIN bridge *" | write_file 440 root:root "$sudoers.new"
   run visudo -cf "$sudoers.new"
   run mv "$sudoers.new" "$sudoers"
   render "$name" vulcain.conf | write_file 644 root:root "/etc/systemd/system/$(unit_of "$name").d/vulcain.conf"
+}
+
+# set_model <name> <provider>: Hermes provider and its default model.
+set_model() {
+  as_profile "$1" hermes config set model.provider "$(hermes_provider "$2")"
+  as_profile "$1" hermes config set model.default "$(cfg "model_${2//-/_}")"
+}
+
+# Honcho memory for one profile: its workspace and honcho.json.
+wire_honcho() {
+  local name=$1 url
+  url=$(cfg honcho_url)
+  # Get-or-create: safe to repeat.
+  run curl -fsS -o /dev/null -X POST -H 'Content-Type: application/json' \
+    -d "{\"id\":\"$name\"}" "$url/v3/workspaces"
+  printf '{\n  "baseUrl": "%s",\n  "hosts": {\n    "hermes": {\n      "enabled": true,\n      "workspace": "%s",\n      "aiPeer": "%s",\n      "peerName": "%s"\n    }\n  }\n}\n' \
+    "$url" "$name" "$name" "$(cfg peer_name)" | write_file 600 "$name:$name" "$(home_of "$name")/.hermes/honcho.json"
+  as_profile "$name" hermes config set memory.provider honcho
 }
 
 cmd_create() {
@@ -524,11 +555,12 @@ cmd_create() {
     die "$(t "refusing: $name is an existing non-managed Linux user" "refusé : $name est un utilisateur Linux existant non géré")"
 
   # --mission and no TTY (Vulcain's bridge, a script): never prompt; secrets
-  # left empty are set afterwards with `usine-hermes secret`.
+  # left empty are set afterwards with `usine-hermes secret`. The preset
+  # never prompts either: `model` and the chat with Vulcain do the rest.
   local batch=0
-  [[ -n $mission && ! -t 0 ]] && batch=1
-  provider=${provider:-openrouter}
-  [[ " $PROVIDERS " == *" $provider "* ]] || die "$(t "unknown provider: $provider" "fournisseur inconnu : $provider")" 2
+  [[ (-n $mission && ! -t 0) || -n $preset ]] && batch=1
+  [[ -n $preset ]] || provider=${provider:-openrouter}
+  [[ (-z $provider && -n $preset) || " $PROVIDERS " == *" $provider "* ]] || die "$(t "unknown provider: $provider" "fournisseur inconnu : $provider")" 2
   local key_name login=n key="" token=""
   key_name=$(key_var "$provider")
   [[ -n $mission || $batch == 1 ]] || ask mission "$(t "What should $name do? (one sentence):" "Que doit faire $name ? (une phrase) :")"
@@ -536,7 +568,7 @@ cmd_create() {
   mission=${mission:-help the operator with day-to-day tasks}
   # The shared key (stored at init) is the default OpenRouter key.
   [[ $provider != openrouter || ! -r $KEY_FILE ]] || key=$(<"$KEY_FILE")
-  if [[ -z $key_name ]]; then
+  if [[ -n $provider && -z $key_name ]]; then
     sub_warning "$provider" >&2
     t "The login runs as Linux user $name; its tokens stay in $home." \
       "La connexion se fait en tant qu'utilisateur Linux $name ; ses jetons restent dans $home." >&2
@@ -563,18 +595,8 @@ cmd_create() {
     printf '# %s\n\n## Personality\n%s\n\n## Mission\n%s\n' "$name" "$personality" "$mission"
   fi | write_file 644 "$name:$name" "$hermes_home/SOUL.md"
 
-  as_profile "$name" hermes config set model.provider "$provider"
-  as_profile "$name" hermes config set model.default "$(cfg "model_${provider//-/_}")"
-  if [[ $(cfg honcho) == true ]]; then
-    local url
-    url=$(cfg honcho_url)
-    # Get-or-create: safe to repeat.
-    run curl -fsS -o /dev/null -X POST -H 'Content-Type: application/json' \
-      -d "{\"id\":\"$name\"}" "$url/v3/workspaces"
-    printf '{\n  "baseUrl": "%s",\n  "hosts": {\n    "hermes": {\n      "enabled": true,\n      "workspace": "%s",\n      "aiPeer": "%s",\n      "peerName": "%s"\n    }\n  }\n}\n' \
-      "$url" "$name" "$name" "$(cfg peer_name)" | write_file 600 "$name:$name" "$hermes_home/honcho.json"
-    as_profile "$name" hermes config set memory.provider honcho
-  fi
+  [[ -z $provider ]] || set_model "$name" "$provider"
+  [[ $(cfg honcho) != true ]] || wire_honcho "$name"
 
   if [[ $provider == claude-subscription-directsdk-experimental ]]; then
     # Native installer puts claude in ~/.local/bin of the profile.
@@ -594,7 +616,7 @@ cmd_create() {
   render "$name" isolate.conf | write_file 644 root:root "/etc/systemd/system/$unit.d/isolate.conf"
   [[ -z $preset ]] || install_vulcain "$name"
   run systemctl daemon-reload
-  if [[ -n $key_name ]]; then :
+  if [[ -z $provider || -n $key_name ]]; then :
   elif [[ $login == [oOyY]* ]]; then
     sub_login "$name" "$provider"
   else
@@ -605,8 +627,9 @@ cmd_create() {
     t "Key to set: sudo usine-hermes secret $name $key_name" "Clé à saisir : sudo usine-hermes secret $name $key_name"
   if [[ -n $token ]]; then
     run systemctl enable --now "$unit"
-    if [[ -n $preset ]]; then t "✓ Vulcain is online: talk to it on Discord." "✓ Vulcain est en ligne : parle-lui sur Discord."
-    else t "✓ $name created and started. Mention @$name on Discord." "✓ $name créée et démarrée. Mentionne @$name sur Discord."; fi
+    t "✓ $name created and started. Mention @$name on Discord." "✓ $name créée et démarrée. Mentionne @$name sur Discord."
+  elif [[ -n $preset ]]; then
+    t "✓ Vulcain created." "✓ Vulcain créé."
   else
     t "✓ $name created. Once you have the bot token, it starts with:" "✓ $name créée. Quand tu as le token du bot, il démarre avec :"
     echo "  sudo usine-hermes secret $name"
@@ -645,6 +668,24 @@ secret_keys() {
   key_var "$(provider_of "$1")"
 }
 
+# A profile's .env, read as the profile: a planted link cannot make root
+# copy another file.
+env_read() {
+  if [[ $DRY_RUN == 1 ]]; then cat "$(env_file "$1")" 2>/dev/null || true
+  else runuser -u "$1" -- cat "$(env_file "$1")" 2>/dev/null || true; fi
+}
+
+# env_set <name> <key> <value>: replace or append one .env line. printf and
+# here-strings keep the value off any argv.
+env_set() {
+  local new
+  new=$(env_read "$1" | grep -v "^$2=" | grep -v '^$' || true)
+  printf -v new '%s\n%s=%s' "$new" "$2" "$3"
+  new=${new#$'\n'}
+  [[ $DRY_RUN == 0 ]] || echo "# $1 .env keys: $(cut -d= -f1 <<<"$new" | paste -sd' ' -)"
+  printf '%s\n' "$new" | write_file 600 "$1:$1" "$(env_file "$1")" secret
+}
+
 # secret <name> [KEY]: no KEY is the Discord token, then a stopped profile starts.
 cmd_secret() {
   local name=$1 key=${2:-DISCORD_BOT_TOKEN} unit
@@ -653,21 +694,13 @@ cmd_secret() {
     die "$(t "unknown key: '$key' (allowed: $(secret_keys "$name" | paste -sd' ' -))" \
       "clé inconnue : '$key' (autorisées : $(secret_keys "$name" | paste -sd' ' -))")" 2
   need_root secret
-  local env value old new
-  env=$(env_file "$name") unit=$(unit_of "$name")
+  local value
+  unit=$(unit_of "$name")
   if [[ $# -eq 1 ]]; then secret value "$(t "Discord bot token for $name:" "Token du bot Discord $(of "$name") :")"
   else secret value "$(t "$key for $name (hidden):" "$key pour $name (saisie masquée) :")"; fi
   [[ -n $value ]] || die "$(t "empty value, $key unchanged" "valeur vide, $key inchangée")"
   [[ $key != DISCORD_BOT_TOKEN ]] || check_token "$name" "$value"
-  # Read as the profile: a planted link cannot make root copy another file.
-  if [[ $DRY_RUN == 1 ]]; then old=$(cat "$env" 2>/dev/null) || old=
-  else old=$(runuser -u "$name" -- cat "$env" 2>/dev/null) || old=; fi
-  # Replace or append; printf and here-strings keep the value off any argv.
-  new=$(grep -v "^$key=" <<<"$old" | grep -v "^\$" || true)
-  printf -v new '%s\n%s=%s' "$new" "$key" "$value"
-  new=${new#$'\n'}
-  [[ $DRY_RUN == 0 ]] || echo "# .env keys: $(cut -d= -f1 <<<"$new" | paste -sd' ' -)"
-  printf '%s\n' "$new" | write_file 600 "$name:$name" "$env" secret
+  env_set "$name" "$key" "$value"
   t "$key set for $name" "$key enregistrée pour $name"
   if systemctl is-active "$unit" >/dev/null 2>&1; then
     t "$name is running: apply with sudo usine-hermes restart $name" "$name tourne : applique avec sudo usine-hermes restart $name"
@@ -734,6 +767,172 @@ cmd_destroy() {
   t "destroyed $name" "$name supprimé"
 }
 
+# Menu of `model`, in order; Enter picks the first.
+MENU="openai-codex anthropic-oauth openrouter anthropic openai-api xai xai-oauth gemini deepseek"
+
+menu_label() {
+  case $1 in
+    openai-codex) t "ChatGPT (Codex subscription)" "ChatGPT (abonnement Codex)" ;;
+    anthropic-oauth) t "Claude (Max subscription + credits)" "Claude (abonnement Max + crédits)" ;;
+    openrouter) t "OpenRouter (API key)" "OpenRouter (clé API)" ;;
+    anthropic) t "Anthropic (API key)" "Anthropic (clé API)" ;;
+    openai-api) t "OpenAI (API key)" "OpenAI (clé API)" ;;
+    xai) t "xAI (API key)" "xAI (clé API)" ;;
+    xai-oauth) t "SuperGrok (subscription)" "SuperGrok (abonnement)" ;;
+    gemini) t "Gemini (API key)" "Gemini (clé API)" ;;
+    deepseek) t "DeepSeek (API key)" "DeepSeek (clé API)" ;;
+  esac
+}
+
+# model <name>: pick a provider, then the login (as the profile user) or the
+# hidden key. The registry records it only once that worked.
+cmd_model() {
+  local name=$1 p i=0 choice provider key_name key="" unit
+  need_managed "$name"
+  need_root model
+  printf '%s\n' "$(t "Which model for $name?" "Quel modèle pour $name ?")" >&2
+  for p in $MENU; do
+    i=$((i + 1))
+    printf '  %d) %s%s\n' "$i" "$(menu_label "$p")" "$( ((i > 1)) || t "   (Enter)" "   (Entrée)")" >&2
+  done
+  ask choice ">"
+  choice=${choice:-1}
+  [[ $choice =~ ^[1-9]$ ]] || die "$(t "invalid choice: $choice" "choix invalide : $choice")" 2
+  read -r -a p <<<"$MENU"
+  provider=${p[choice - 1]}
+  key_name=$(key_var "$provider")
+  if [[ -n $key_name ]]; then
+    secret key "$(t "$key_name for $name (hidden):" "$key_name pour $name (saisie masquée) :")"
+    [[ -n $key ]] || die "$(t "empty value, model unchanged" "valeur vide, modèle inchangé")"
+  else
+    sub_warning "$provider" >&2
+  fi
+  set_model "$name" "$provider"
+  if [[ -n $key_name ]]; then env_set "$name" "$key_name" "$key"
+  else sub_login "$name" "$provider"; fi
+  echo "provider=$provider" | write_file 644 root:root "$REGISTRY/$name"
+  unit=$(unit_of "$name")
+  if systemctl is-active "$unit" >/dev/null 2>&1; then run systemctl restart "$unit"; fi
+  t "✓ $name now uses $(menu_label "$provider")." "✓ $name utilise maintenant $(menu_label "$provider")."
+}
+
+# No argument: the terminal chat with Vulcain (Hermes' classic REPL), as its user.
+cmd_chat() {
+  local home
+  [[ -f $REGISTRY/vulcain ]] || { usage; return; }
+  check_config
+  [[ $DRY_RUN == 1 || (-t 0 && -t 1) ]] ||
+    die "$(t "the chat needs a terminal (over SSH: ssh -t <host> sudo usine-hermes)" \
+      "le chat a besoin d'un terminal (en SSH : ssh -t <hôte> sudo usine-hermes)")"
+  need_root ""
+  home=$(home_of vulcain)
+  cd / && run runuser --pty -u vulcain -- env HOME="$home" HERMES_HOME="$home/.hermes" \
+    HERMES_LAZY_INSTALL_TARGET="$home/lazy-packages" \
+    PATH="$home/.local/bin:/usr/local/bin:/usr/bin:/bin" hermes
+}
+
+# cfg_set <key> <value>: rewrite one line of the config (root, 644).
+cfg_set() {
+  local new
+  new=$(awk -v k="$1" -v v="$2" 'index($0, k ":") == 1 { print k ": " v; next } { print }' "$CONFIG")
+  printf '%s\n' "$new" | write_file 644 "$EUID" "$CONFIG"
+}
+
+# Secret captured by the usine-secret skill in <from>'s .env (hidden prompt,
+# never seen by the model). Prints it; never logs it.
+pending_secret() {
+  local v
+  v=$(env_read "$1" | env_get /dev/stdin USINE_PENDING_SECRET)
+  [[ -n $v ]] || die "$(t "no pending secret for $1: load the usine-secret skill first" \
+    "aucun secret en attente pour $1 : charge d'abord le skill usine-secret")"
+  # Hermes quotes values with spaces or quotes; no token or key has them.
+  [[ $v =~ ^[[:graph:]]+$ && $v != *[\"\'#]* ]] ||
+    die "$(t "pending secret has an unexpected shape, retype it" "le secret en attente a une forme inattendue, ressaisis-le")"
+  printf '%s' "$v"
+}
+
+# Empty, not removed: Hermes then asks again at the next capture (a value
+# still in its os.environ would otherwise count as set). The touch makes the
+# skill look changed, so a second view in the same chat is not deduplicated.
+clear_pending() {
+  env_set "$1" USINE_PENDING_SECRET ""
+  if [[ $DRY_RUN == 1 ]]; then run touch "$(home_of "$1")/.hermes/skills/usine-secret/SKILL.md"
+  else runuser -u "$1" -- touch "$(home_of "$1")/.hermes/skills/usine-secret/SKILL.md" || true; fi
+}
+
+# Invite link of a bot: the token's first segment is its application id in
+# base64url. The id is public; the token never leaves here-strings.
+invite_link() {
+  local seg id
+  seg=$(cut -d. -f1 <<<"$1" | tr -- '-_' '+/')
+  while ((${#seg} % 4)); do seg+='='; done
+  id=$(base64 -d <<<"$seg" 2>/dev/null) || return 0
+  [[ $id =~ ^[0-9]{5,25}$ ]] || return 0
+  t "Invite link:" "Lien d'invitation :"
+  echo "  https://discord.com/oauth2/authorize?client_id=$id&scope=bot+applications.commands&permissions=309237763136"
+}
+
+# take-secret <from> <name> <KEY>: move the pending secret of <from> into
+# <name>'s .env, then start <name> if it was its Discord token.
+cmd_take_secret() {
+  local from=$1 name=$2 key=$3 value unit
+  need_root take-secret
+  need_managed "$from"
+  need_managed "$name"
+  grep -qxF -- "$key" <(secret_keys "$name") ||
+    die "$(t "unknown key: '$key' (allowed: $(secret_keys "$name" | paste -sd' ' -))" \
+      "clé inconnue : '$key' (autorisées : $(secret_keys "$name" | paste -sd' ' -))")" 2
+  value=$(pending_secret "$from")
+  [[ $key != DISCORD_BOT_TOKEN ]] || check_token "$name" "$value"
+  env_set "$name" "$key" "$value"
+  clear_pending "$from"
+  t "$key set for $name" "$key enregistrée pour $name"
+  [[ $key != DISCORD_BOT_TOKEN ]] || invite_link "$value"
+  unit=$(unit_of "$name")
+  if [[ $key == DISCORD_BOT_TOKEN ]] && ! systemctl is-active "$unit" >/dev/null 2>&1; then
+    run systemctl enable --now "$unit"
+    t "✓ $name started." "✓ $name démarrée."
+  fi
+}
+
+# allow <ids>: who may talk to every agent, in the config and every .env.
+cmd_allow() {
+  local ids=${1// /} p
+  check_value discord_allowed_users "$ids"
+  need_root allow
+  cfg_set discord_allowed_users "$ids"
+  for p in $(profiles); do
+    env_set "$p" DISCORD_ALLOWED_USERS "$ids"
+    if systemctl is-active "$(unit_of "$p")" >/dev/null 2>&1; then run systemctl restart "$(unit_of "$p")"; fi
+  done
+  t "✓ allowed Discord users: $ids" "✓ utilisateurs Discord autorisés : $ids"
+}
+
+# memory [from]: turn Honcho on. The OpenRouter key is <from>'s pending
+# secret (Vulcain) or asked hidden; it becomes the root key file.
+cmd_memory() {
+  local from=${1:-} key="" p
+  need_root memory
+  if [[ -n $from ]]; then
+    need_managed "$from"
+    key=$(pending_secret "$from")
+  else
+    secret key "$(t "OpenRouter key for the memory (hidden):" "Clé OpenRouter pour la mémoire (saisie masquée) :")"
+    [[ -n $key ]] || die "$(t "empty value, memory unchanged" "valeur vide, mémoire inchangée")"
+  fi
+  # printf is a builtin: the key never reaches a process argv.
+  printf '%s\n' "$key" | write_file 600 root:root "$KEY_FILE" secret
+  [[ -z $from ]] || clear_pending "$from"
+  cfg_set honcho true
+  bootstrap_docker
+  bootstrap_honcho
+  for p in $(profiles); do
+    wire_honcho "$p"
+    if systemctl is-active "$(unit_of "$p")" >/dev/null 2>&1; then run systemctl restart "$(unit_of "$p")"; fi
+  done
+  t "✓ memory on" "✓ mémoire activée"
+}
+
 # Bridge for the Vulcain preset, run by sudo (one sudoers rule). Re-validates
 # every argument, logs caller/action/target to the journal, then hands the
 # command to systemd so it runs as root outside the caller's sandbox.
@@ -743,9 +942,17 @@ cmd_bridge() {
   check_name "$caller"
   need_managed "$caller"
   shift || true
-  usage="bridge: usage: list | doctor [name] | status|start|restart <name> | logs <name> [-n N<=1000] | create <name> --mission T [--personality T] [--provider P]"
+  usage="bridge: usage: list | memory | doctor [name] | status|start|restart <name> | logs <name> [-n N<=1000] | take-secret <name> <KEY> | allow <ids> | create <name> --mission T [--personality T] [--provider P]"
   case $action in
-    list) [[ $# -eq 0 ]] || die "$usage" 2 ;;
+    list | memory) [[ $# -eq 0 ]] || die "$usage" 2 ;;
+    take-secret)
+      check_name "$target"
+      [[ $# -eq 2 && $2 =~ ^[A-Z][A-Z0-9_]{0,63}$ ]] || die "$usage" 2
+      ;;
+    allow)
+      [[ $# -eq 1 ]] || die "$usage" 2
+      check_value discord_allowed_users "$target"
+      ;;
     doctor)
       [[ $# -le 1 ]] || die "$usage" 2
       [[ -z $target ]] || check_name "$target"
@@ -779,7 +986,7 @@ cmd_bridge() {
       ;;
     *) die "bridge: '$action' not allowed ($usage)" 2 ;;
   esac
-  [[ $target != "$caller" || $action == status || $action == logs ]] ||
+  [[ $target != "$caller" || $action == status || $action == logs || $action == take-secret ]] ||
     die "bridge: $action on its own profile is not allowed" 2
   if [[ $action == create ]]; then
     local max
@@ -789,6 +996,10 @@ cmd_bridge() {
   fi
   need_root bridge
   run logger -t usine-hermes-bridge "caller=$caller action=$action target=${target:--}"
+  # take-secret and memory read the caller's pending secret.
+  case $action in
+    take-secret | memory) set -- "$caller" "$@" ;;
+  esac
   run systemd-run --wait --pipe --quiet --collect "$BIN" "$action" "$@" </dev/null
 }
 
@@ -850,12 +1061,13 @@ main() {
   done
   set -- "${args[@]+"${args[@]}"}"
 
-  local cmd=${1:-help}
+  local cmd=${1:-chat}
   shift || true
   case $cmd in
     help | -h | --help) usage ;;
-    create | start | stop | restart | status | logs | destroy | secret) check_name "${1:-}" ;;&
-    create | start | stop | restart | status | logs | destroy | secret | list | config | bootstrap | doctor | bridge)
+    create | start | stop | restart | status | logs | destroy | secret | model) check_name "${1:-}" ;;&
+    create | start | stop | restart | status | logs | destroy | secret | model | list | config | bootstrap | doctor | bridge | \
+      allow | memory | take-secret)
       check_config ;;&
     create) cmd_create "$@" ;;
     start) cmd_start "$1" ;;
@@ -866,6 +1078,19 @@ main() {
       ;;
     status) cmd_status "$1" ;;
     secret) cmd_secret "$@" ;;
+    model) cmd_model "$1" ;;
+    chat) cmd_chat ;;
+    allow) cmd_allow "${1:-}" ;;
+    memory)
+      [[ -z ${1:-} ]] || check_name "$1"
+      cmd_memory "${1:-}"
+      ;;
+    take-secret)
+      [[ $# -eq 3 ]] || die "usage: usine-hermes take-secret <from> <name> <KEY>" 2
+      check_name "$1"
+      check_name "$2"
+      cmd_take_secret "$@"
+      ;;
     logs) cmd_logs "$@" ;;
     list) cmd_list ;;
     init) cmd_init ;;
